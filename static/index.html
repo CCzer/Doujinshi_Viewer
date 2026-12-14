@@ -80,6 +80,7 @@
       <h1>同人志书库</h1>
       <div class="masthead-actions">
         <p id="summary" role="status"></p>
+        <button id="favorites-only" type="button" aria-pressed="false">收藏夹</button>
         <button id="library-refresh" type="button">刷新书库</button>
         <button id="settings-open" type="button">设置</button>
       </div>
@@ -111,8 +112,12 @@
         <div id="books"></div>
         <nav id="pagination" class="pagination" aria-label="书库分页" hidden>
           <button id="previous-page" type="button">上一页</button>
-          <span id="page-number" role="status"></span>
+          <span id="page-links"></span>
           <button id="next-page" type="button">下一页</button>
+          <form id="page-jump">
+            <label>跳至 <input id="jump-number" type="number" min="1" step="1" inputmode="numeric" required aria-label="目标页码"> 页</label>
+            <button type="submit">跳转</button>
+          </form>
         </nav>
       </section>
     </div>
@@ -126,6 +131,8 @@
           <input id="page-size" type="range" min="40" max="180" step="5" value="100">
         </div>
         <h1 id="reading-title"></h1>
+        <button id="favorite-toggle" type="button" aria-pressed="false">收藏</button>
+        <span id="favorite-error" role="status" hidden>收藏状态保存失败，请重试</span>
         <label for="speed">速度 <output id="speed-value">90</output> px/s</label>
         <input id="speed" type="range" min="10" max="600" step="5" value="90">
         <button id="scroll-toggle" type="button" disabled aria-pressed="false">自动滚动</button>

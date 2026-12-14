@@ -207,7 +207,10 @@ def scan(sources, database):
                 );
             COMMIT;
         """)
-        if "album_source" not in {column["name"] for column in conn.execute("PRAGMA table_info(books)")}:
+        columns = {column["name"] for column in conn.execute("PRAGMA table_info(books)")}
+        if "favorite" not in columns:
+            conn.execute("ALTER TABLE books ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0")
+        if "album_source" not in columns:
             conn.execute("ALTER TABLE books ADD COLUMN album_source TEXT")
             conn.execute("UPDATE books SET album_source = 'jm' WHERE album IS NOT NULL")
         for source, files in discovered.items():

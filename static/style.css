@@ -149,7 +149,9 @@ dialog form input {
   flex-wrap: wrap;
 }
 .pagination { justify-content: center; margin-top: 1rem; }
-#page-number { color: var(--muted); }
+#page-links, #page-jump { display: inline-flex; align-items: center; justify-content: center; gap: .35rem; flex-wrap: wrap; }
+#jump-number { width: 5em; }
+#page-links [aria-current="page"] { background: var(--accent); color: #101318; }
 
 .book-edit { margin-top: .65rem; font-size: .875rem; white-space: nowrap; }
 .chips .book-edit { margin-top: 0; }

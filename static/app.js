@@ -18,6 +18,10 @@ const autoPageDelay = byId("auto-page-delay");
 const speed = byId("speed");
 const pageSize = byId("page-size");
 const bookSearch = byId("book-search");
+const libraryTitle = document.title;
+const favoritesOnly = byId("favorites-only");
+const favoriteToggle = byId("favorite-toggle");
+const savingFavorites = new Set();
 const BOOKS_PER_PAGE = 20;
 const COLLAPSED_TAG_COUNT = 15;
 const BOOK_TAG_PREVIEW_COUNT = 5;
@@ -93,7 +97,8 @@ function renderLibrary() {
     if (!known.has(key)) selected.delete(key);
   }
   const query = bookSearch.value.trim().toLowerCase();
-  const shown = books.filter(book => book.name.toLowerCase().includes(query)
+  const favorites = favoritesOnly.getAttribute("aria-pressed") === "true";
+  const shown = books.filter(book => (!favorites || book.favorite) && book.name.toLowerCase().includes(query)
     && [...selected].every(key => book.tags.some(tag => tagKey(tag) === key)));
   const pageCount = Math.max(1, Math.ceil(shown.length / BOOKS_PER_PAGE));
   bookPage = Math.min(bookPage, pageCount);
@@ -107,7 +112,7 @@ function renderLibrary() {
     unresolved ? unresolved + " 本标签待确认" : "",
   ].filter(Boolean).join(" · ");
   byId("clear").hidden = !selected.size;
-  byId("results-title").textContent = selected.size || query ? "筛选结果" : "全部同人志";
+  byId("results-title").textContent = favorites ? "收藏夹" : selected.size || query ? "筛选结果" : "全部同人志";
   byId("count").textContent = shown.length + " 本";
 
   facets.replaceChildren();
@@ -195,11 +200,12 @@ function renderLibrary() {
   }
   if (!shown.length) {
     const emptyMessage = query ? "没有符合搜索条件的同人志"
-      : selected.size ? "没有同时包含所选标签的同人志" : "书库为空";
+      : selected.size ? "没有同时包含所选标签的同人志" : favorites ? "暂无收藏，可在阅读时点击「收藏」" : "书库为空";
     showMessage(results, emptyMessage);
   }
   byId("pagination").hidden = pageCount === 1;
-  byId("page-number").textContent = "第 " + bookPage + " 页，共 " + pageCount + " 页";
+  renderPageLinks(pageCount);
+  byId("jump-number").max = pageCount;
   byId("previous-page").disabled = bookPage === 1;
   byId("next-page").disabled = bookPage === pageCount;
 }
@@ -390,6 +396,7 @@ function resetReader() {
 async function route() {
   const id = Number(location.hash.match(/^#book\/(\d+)$/)?.[1]);
   const book = books.find(item => item.id === id);
+  document.title = book ? book.name : libraryTitle;
   if (!book) {
     loadSequence++;
     activeBook = null;
@@ -399,7 +406,11 @@ async function route() {
     pages.replaceChildren();
     return;
   }
+  favoriteToggle.setAttribute("aria-pressed", String(book.favorite));
+  favoriteToggle.textContent = book.favorite ? "取消收藏" : "收藏";
+  favoriteToggle.disabled = savingFavorites.has(book.id);
   if (activeBook === book.id) return;
+  byId("favorite-error").hidden = true;
   activeBook = book.id;
   const sequence = ++loadSequence;
   resetReader();
@@ -436,7 +447,10 @@ async function route() {
   }
 }
 
-speed.addEventListener("input", () => { byId("speed-value").value = speed.value; });
+speed.addEventListener("input", () => {
+  byId("speed-value").value = speed.value;
+  saveReaderPreferences();
+});
 
 function resizePages() {
   const scale = Number(pageSize.value);
@@ -461,6 +475,8 @@ toggle.addEventListener("click", () => {
 });
 const modeControls = [...document.querySelectorAll('input[name="reader-mode"]')];
 
+let savedPageDelay = autoPageDelay.valueAsNumber;
+
 function restoreReaderPreferences() {
   try {
     const preferences = JSON.parse(localStorage.getItem("reader-preferences"));
@@ -469,6 +485,15 @@ function restoreReaderPreferences() {
     if (savedMode) {
       savedMode.checked = true;
       readingMode = savedMode.value;
+    }
+    if (Number.isFinite(preferences.scrollSpeed)) {
+      speed.value = preferences.scrollSpeed;
+      byId("speed-value").value = speed.value;
+    }
+    if (Number.isFinite(preferences.pageDelay)) {
+      autoPageDelay.value = preferences.pageDelay;
+      if (autoPageDelay.validity.valid) savedPageDelay = autoPageDelay.valueAsNumber;
+      else autoPageDelay.value = savedPageDelay;
     }
     reverseClick.checked = preferences.reverseClick === true;
     reverseSwipe.checked = preferences.reverseSwipe === true;
@@ -481,6 +506,8 @@ function saveReaderPreferences() {
   try {
     localStorage.setItem("reader-preferences", JSON.stringify({
       mode: readingMode,
+      scrollSpeed: speed.valueAsNumber,
+      pageDelay: savedPageDelay,
       reverseClick: reverseClick.checked,
       reverseSwipe: reverseSwipe.checked,
     }));
@@ -624,9 +651,45 @@ autoPageToggle.addEventListener("click", () => {
 });
 
 autoPageDelay.addEventListener("input", () => {
+  if (autoPageDelay.validity.valid) {
+    savedPageDelay = autoPageDelay.valueAsNumber;
+    saveReaderPreferences();
+  }
   if (pageTimer === null) return;
   if (autoPageDelay.validity.valid) scheduleAutoPage();
   else stopAutoPage();
+});
+
+favoritesOnly.addEventListener("click", () => {
+  favoritesOnly.setAttribute("aria-pressed", favoritesOnly.getAttribute("aria-pressed") !== "true");
+  bookPage = 1;
+  renderLibrary();
+});
+
+favoriteToggle.addEventListener("click", async () => {
+  const book = books.find(item => item.id === activeBook);
+  if (!book || savingFavorites.has(book.id)) return;
+  savingFavorites.add(book.id);
+  favoriteToggle.disabled = true;
+  byId("favorite-error").hidden = true;
+  try {
+    const response = await fetch("/api/books/" + book.id + "/favorite", {
+      method: "PUT",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({favorite: !book.favorite}),
+    });
+    if (!response.ok) throw new Error("favorite");
+    const result = await response.json();
+    const current = books.find(item => item.id === book.id);
+    if (current) current.favorite = result.favorite;
+    renderLibrary();
+    refresh();
+  } catch {
+    if (activeBook === book.id) byId("favorite-error").hidden = false;
+  } finally {
+    savingFavorites.delete(book.id);
+    route();
+  }
 });
 
 bookSearch.addEventListener("input", () => {
@@ -639,14 +702,44 @@ byId("clear").addEventListener("click", () => {
   bookPage = 1;
   renderLibrary();
 });
-function changePage(step) {
-  bookPage += step;
+function renderPageLinks(total) {
+  const links = byId("page-links");
+  links.replaceChildren();
+  const start = Math.max(2, Math.min(bookPage - 1, total - 4));
+  const end = Math.min(total - 1, Math.max(bookPage + 1, 5));
+  const visible = new Set([1, total]);
+  for (let page = start; page <= end; page++) visible.add(page);
+  let previous = 0;
+  function addPage(page) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = page;
+    button.setAttribute("aria-label", "第 " + page + " 页");
+    if (page === bookPage) button.setAttribute("aria-current", "page");
+    button.addEventListener("click", () => changePage(page));
+    links.append(button);
+  }
+  for (const page of [...visible].sort((a, b) => a - b)) {
+    if (page - previous === 2) addPage(previous + 1);
+    if (page - previous > 2) links.append("…");
+    addPage(page);
+    previous = page;
+  }
+}
+
+function changePage(page) {
+  bookPage = page;
   renderLibrary();
   byId("results-title").scrollIntoView({block: "start"});
 }
 
-byId("previous-page").addEventListener("click", () => changePage(-1));
-byId("next-page").addEventListener("click", () => changePage(1));
+byId("page-jump").addEventListener("submit", event => {
+  event.preventDefault();
+  changePage(byId("jump-number").valueAsNumber);
+  byId("jump-number").value = "";
+});
+byId("previous-page").addEventListener("click", () => changePage(bookPage - 1));
+byId("next-page").addEventListener("click", () => changePage(bookPage + 1));
 window.addEventListener("hashchange", () => {
   if (byId("setup").hidden && initialized) route();
 });

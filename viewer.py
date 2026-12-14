@@ -283,7 +283,7 @@ def create_app(config_path, database, no_jm=False, base=BASE):
             placeholders = ",".join("?" for _ in current)
             with connect(database) as conn:
                 rows = conn.execute(f"""
-                    SELECT b.id, b.path,
+                    SELECT b.id, b.path, b.favorite,
                         CASE WHEN m.book_id IS NULL THEN b.status ELSE 'manual' END AS status,
                         b.album_source, t.kind, t.name
                     FROM books b
@@ -295,7 +295,7 @@ def create_app(config_path, database, no_jm=False, base=BASE):
             for row in rows:
                 book = books.setdefault(row["id"], {
                     "id": row["id"], "name": Path(row["path"]).name,
-                    "status": row["status"], "tag_source": row["album_source"], "tags": [],
+                    "favorite": bool(row["favorite"]), "status": row["status"], "tag_source": row["album_source"], "tags": [],
                 })
                 if row["kind"]:
                     book["tags"].append({"kind": row["kind"], "name": row["name"]})
@@ -386,6 +386,24 @@ def create_app(config_path, database, no_jm=False, base=BASE):
                     conn.execute("DELETE FROM tag_aliases WHERE kind = ? AND alias = ?", (kind, alias))
                 rows = conn.execute("SELECT kind, alias, target FROM tag_aliases ORDER BY kind, alias").fetchall()
         return jsonify([dict(row) for row in rows])
+
+    @app.put("/api/books/<int:book_id>/favorite")
+    def set_favorite(book_id):
+        values = request.get_json(silent=True)
+        if not isinstance(values, dict) or type(values.get("favorite")) is not bool:
+            return jsonify(error="收藏状态无效"), 400
+        with lock:
+            if not sources:
+                abort(404)
+            placeholders = ",".join("?" for _ in sources)
+            with connect(database) as conn:
+                updated = conn.execute(
+                    f"UPDATE books SET favorite = ? WHERE id = ? AND source IN ({placeholders})",
+                    (values["favorite"], book_id, *sources),
+                )
+                if not updated.rowcount:
+                    abort(404)
+        return jsonify(favorite=values["favorite"])
 
     @app.post("/api/books/<int:book_id>/tags")
     def edit_tag(book_id):
