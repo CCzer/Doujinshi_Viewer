@@ -35,6 +35,7 @@
 !/downloader/__main__.py
 !/downloader/media.py
 !/downloader/catalog.py
+!/downloader/tags.json.gz
 !/downloader/static/
 /downloader/static/*
 !/downloader/static/downloader.css

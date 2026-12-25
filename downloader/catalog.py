@@ -1,6 +1,9 @@
+import gzip
+import json
 import logging
 import sqlite3
 import time
+from pathlib import Path
 from threading import Lock, Thread
 from urllib.error import HTTPError, URLError
 
@@ -36,6 +39,17 @@ class Catalog:
                 );
                 INSERT OR IGNORE INTO nhentai_tag_sync (id) VALUES (1);
             """)
+            if db.execute("SELECT status FROM nhentai_tag_sync").fetchone()["status"] == "idle":
+                with gzip.open(Path(__file__).with_name("tags.json.gz"), "rt", encoding="utf-8") as seed:
+                    rows = json.load(seed)
+                db.executemany("""
+                    INSERT OR IGNORE INTO nhentai_tags (id, type, name, normalized, slug, count)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, ((tag_id, kind, name, name.casefold(), slug, count)
+                      for tag_id, kind, name, slug, count in rows))
+                db.execute("""
+                    UPDATE nhentai_tag_sync SET status='done', category=? WHERE status='idle'
+                """, (len(TAG_TYPES),))
         if self.status()["status"] == "running":
             self.start()
 
