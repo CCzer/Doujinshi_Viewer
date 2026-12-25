@@ -106,13 +106,23 @@ def retry_delay(value):
     return 60
 
 
+def viewer_tags(gallery):
+    tags = {kind: [] for kind in TAG_GROUPS}
+    for tag in gallery["tags"]:
+        kind = TAG_KINDS.get(tag["type"])
+        name = tag["name"].strip()
+        if kind and name:
+            tags[kind].append(name)
+    return tags
+
+
 class NhentaiClient:
     def __init__(self, api_key=""):
         self.api_key = api_key
         self.intervals = {"search": 3.1, "gallery": 1.4} if api_key else {"search": 6.1, "gallery": 3.1}
         self.ready_at = dict.fromkeys(self.intervals, 0.0)
 
-    def get(self, endpoint, path, params=None):
+    def get(self, endpoint, path, params=None, response_type=dict):
         if params:
             path += "?" + urlencode(params)
         remaining = self.ready_at[endpoint] - time.monotonic()
@@ -131,7 +141,7 @@ class NhentaiClient:
                     self.intervals[endpoint], retry_delay(error.headers.get("Retry-After"))
                 )
             raise
-        if not isinstance(result, dict):
+        if not isinstance(result, response_type):
             raise ValueError("Unexpected nHentai response")
         return result
 
@@ -165,13 +175,7 @@ class NhentaiClient:
                         )
                     else:
                         gallery = self.gallery(next(iter(matches)))
-                    tags = {kind: [] for kind in TAG_GROUPS}
-                    for tag in gallery["tags"]:
-                        kind = TAG_KINDS.get(tag["type"])
-                        name = tag["name"].strip()
-                        if kind and name:
-                            tags[kind].append(name)
-                    return SimpleNamespace(album_id=str(gallery["id"]), **tags)
+                    return SimpleNamespace(album_id=str(gallery["id"]), **viewer_tags(gallery))
                 if page >= result["num_pages"]:
                     break
         return None

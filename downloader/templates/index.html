@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nHentai 下载器</title>
+  <link rel="stylesheet" href="{{ url_for('viewer_styles') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='downloader.css') }}">
+</head>
+<body>
+<main class="shell download-shell" data-view="{{ view }}" data-page="{{ page }}">
+  <header class="masthead">
+    <h1>nHentai 下载器</h1>
+    <nav class="download-nav" aria-label="下载器导航">
+      <a href="/" {% if view == 'download' %}aria-current="page"{% endif %}>搜索与下载</a>
+      <a href="/discover" {% if view == 'discover' %}aria-current="page"{% endif %}>发现</a>
+    </nav>
+  </header>
+  <p class="status settings-line" id="settings" {% if view == 'discover' %}hidden{% endif %}>正在读取 Viewer 配置…</p>
+  <div class="download-layout">
+  <section class="browse" aria-labelledby="search-heading">
+    <h2 id="search-heading">{{ '发现' if view == 'discover' else '在线搜索' }}</h2>
+    <div class="actions" {% if view != 'discover' %}hidden{% endif %}>
+      <button type="button" data-feed="latest" aria-pressed="true">最新</button>
+      <button type="button" data-feed="popular-today" aria-pressed="false">今日热门</button>
+      <button type="button" data-feed="popular-week" aria-pressed="false">本周热门</button>
+      <button type="button" data-feed="popular-month" aria-pressed="false">本月热门</button>
+    </div>
+    <form class="search-form" id="search" {% if view == 'discover' %}hidden{% endif %}>
+      <label for="search-query">标题或标签</label>
+      <div class="search-controls">
+      <input id="search-query" type="search" maxlength="200" required placeholder="例如 language:chinese">
+      <button class="primary" type="submit">搜索</button>
+      </div>
+    </form>
+    <details id="tag-picker" {% if view == 'discover' %}hidden{% endif %}>
+      <summary>添加标签</summary>
+      <p class="status" id="tag-sync-status" role="status">正在读取本地标签库…</p>
+      <button id="tag-sync" type="button">同步标签</button>
+      <p class="actions">
+        <label for="tag-query">查找本地标签</label>
+        <input id="tag-query" type="search" maxlength="200" autocomplete="off">
+        <label for="tag-type">类别</label>
+        <select id="tag-type">
+          <option value="">全部类别</option>
+          {% for type in tag_types %}
+          <option value="{{ type }}">{{ {'tag':'一般标签', 'artist':'作者', 'group':'社团', 'parody':'原作', 'character':'角色', 'language':'语言', 'category':'分类'}[type] }}</option>
+          {% endfor %}
+        </select>
+      </p>
+      <div id="tag-results" class="tags"></div>
+    </details>
+    <p class="status result-status" id="search-status" role="status"></p>
+    <ul class="result-grid" id="search-results"></ul>
+    <nav id="search-pages" aria-label="搜索分页" hidden>
+      <button id="previous-page" type="button">上一页</button>
+      <span id="page-numbers"></span>
+      <button id="next-page" type="button">下一页</button>
+    </nav>
+  </section>
+  <aside class="download-sidebar" {% if view == 'discover' %}hidden{% endif %} aria-labelledby="downloads-heading">
+  <section class="download-panel">
+  <h2 id="downloads-heading">通过链接下载</h2>
+  <form id="add">
+    <label for="links">画廊链接或编号，每行一个</label>
+    <textarea id="links" rows="4" required></textarea>
+    <button class="primary" type="submit">加入队列</button>
+  </form>
+  <p class="status" id="message" role="status"></p>
+  </section>
+  <section class="download-panel" aria-labelledby="queue-heading">
+  <h2 id="queue-heading">最近 10 项下载任务</h2>
+  <p class="status">下载完成后，书籍和标签会自动写入 Viewer 书库。</p>
+  <p class="status" id="connection" role="status"></p>
+  <ul id="jobs"></ul>
+  </section>
+  </aside>
+  </div>
+</main>
+<script>
+  const list = document.querySelector("#jobs");
+  const message = document.querySelector("#message");
+  const connection = document.querySelector("#connection");
+  let lastJobs = "";
+  const searchForm = document.querySelector("#search");
+  const searchStatus = document.querySelector("#search-status");
+  const searchResults = document.querySelector("#search-results");
+  const searchPages = document.querySelector("#search-pages");
+  const previousPage = document.querySelector("#previous-page");
+  const nextPage = document.querySelector("#next-page");
+  const isDiscover = document.querySelector("main").dataset.view === "discover";
+  const feedButtons = [...document.querySelectorAll("[data-feed]")];
+  const searchInput = document.querySelector("#search-query");
+  const pageNumbers = document.querySelector("#page-numbers");
+  let currentSearch = null;
+  let pendingSearch = null;
+
+  async function post(url, payload) {
+    const response = await fetch(url, {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+    });
+    if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
+      throw new Error(result.error || `请求失败（HTTP ${response.status}）`);
+    }
+    return response.json();
+  }
+
+  function searchResult(item) {
+    const row = document.createElement("li");
+    row.className = "result";
+    const placeholder = document.createElement("span");
+    placeholder.className = "cover cover-placeholder";
+    placeholder.textContent = "暂无封面";
+    if (item.cover) {
+      const cover = document.createElement("img");
+      cover.className = "cover";
+      cover.alt = "";
+      cover.loading = "lazy";
+      cover.referrerPolicy = "no-referrer";
+      cover.addEventListener("error", () => cover.replaceWith(placeholder));
+      cover.src = item.cover;
+      row.append(cover);
+    } else {
+      row.append(placeholder);
+    }
+    const info = document.createElement("div");
+    info.className = "result-info";
+    const title = document.createElement("a");
+    title.className = "result-title";
+    title.href = `https://nhentai.net/g/${item.id}/`;
+    title.target = "_blank";
+    title.rel = "noopener noreferrer";
+    title.textContent = item.title;
+    const tags = document.createElement("div");
+    tags.className = "tags";
+    function tagLabel(tag) {
+      const label = document.createElement(isDiscover ? "span" : "button");
+      label.textContent = `${tag.type}: ${tag.name}`;
+      if (!isDiscover) {
+        label.type = "button";
+        label.className = "tag-choice";
+        label.addEventListener("click", () => addTag(tag));
+      }
+      return label;
+    }
+    tags.append(...item.tags.map(tagLabel));
+    if (item.more_tags.length) {
+      const details = document.createElement("details");
+      details.className = "result-more-tags";
+      const summary = document.createElement("summary");
+      summary.textContent = `更多标签（${item.more_tags.length}）`;
+      const expandedTags = document.createElement("div");
+      expandedTags.className = "tags";
+      expandedTags.append(...item.more_tags.map(tagLabel));
+      details.append(summary, expandedTags);
+      tags.append(details);
+    }
+    if (item.tag_count > item.tags.length + item.more_tags.length) {
+      const remaining = document.createElement("span");
+      remaining.textContent = "部分标签名称暂不可用";
+      tags.append(remaining);
+    }
+    const metadata = document.createElement("p");
+    metadata.className = "status";
+    metadata.textContent = item.pages ? `#${item.id} · ${item.pages} 页` : `#${item.id}`;
+    const download = document.createElement("button");
+    download.className = "result-download";
+    download.textContent = "加入下载队列";
+    download.addEventListener("click", async () => {
+      download.disabled = true;
+      try {
+        const result = await post("/api/jobs", {links: String(item.id)});
+        download.textContent = result.added ? "已加入队列" : "队列中已有此任务";
+        searchStatus.textContent = `#${item.id} ${download.textContent}`;
+      } catch (error) {
+        searchStatus.textContent = error.message;
+        download.disabled = false;
+      }
+    });
+    info.append(title, metadata, tags, download);
+    row.append(info);
+    return row;
+  }
+
+  function pageUrl(query, page, feed) {
+    const path = isDiscover ? "/discover/pages/" : "/pages/";
+    return path + page + "?" + new URLSearchParams(isDiscover ? {feed} : {q: query});
+  }
+
+  function renderPagination(page, pages) {
+    searchPages.hidden = pages <= 1;
+    previousPage.disabled = page <= 1;
+    nextPage.disabled = page >= pages;
+    pageNumbers.replaceChildren();
+    const start = Math.max(1, Math.min(page - 2, pages - 4));
+    const end = Math.min(pages, start + 4);
+    const numbers = new Set([1]);
+    for (let number = start; number <= end; number++) numbers.add(number);
+    numbers.add(pages);
+    let last = 0;
+    for (const number of numbers) {
+      if (number - last > 1) pageNumbers.append("…");
+      const link = document.createElement("a");
+      link.href = pageUrl(currentSearch.query, number, currentSearch.feed);
+      link.textContent = number;
+      if (number === page) link.setAttribute("aria-current", "page");
+      link.addEventListener("click", event => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        if (number !== page) goToPage(number);
+      });
+      pageNumbers.append(link);
+      last = number;
+    }
+  }
+
+  function showResults(state) {
+    const {query, feed, result} = state;
+    currentSearch = state;
+    searchInput.value = query;
+    feedButtons.forEach(item => item.setAttribute("aria-pressed", String(item.dataset.feed === feed)));
+    searchResults.replaceChildren(...result.results.map(searchResult));
+    renderPagination(result.page, result.pages);
+    searchStatus.textContent = result.results.length
+      ? `第 ${result.page} / ${result.pages} 页${result.tags_error ? " · 部分标签暂时无法加载" : ""}`
+      : "未找到匹配结果";
+  }
+
+  function setBusy(busy) {
+    searchForm.querySelector("button").disabled = busy;
+    feedButtons.forEach(item => { item.disabled = busy; });
+    searchPages.inert = busy;
+  }
+
+  async function runSearch(query, page, feed = "", initial = false) {
+    if (pendingSearch) return;
+    const controller = new AbortController();
+    pendingSearch = controller;
+    setBusy(true);
+    searchStatus.textContent = "正在查询 nHentai…";
+    try {
+      const params = new URLSearchParams(feed ? {feed, page} : {q: query, page});
+      const response = await fetch(`/api/${feed ? "discover" : "search"}?${params}`, {
+        cache: "no-store", signal: controller.signal
+      });
+      const result = await response.json();
+      if (controller.signal.aborted) return;
+      if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+      const state = {query, feed, result};
+      const url = pageUrl(query, result.page, feed);
+      if (initial || url === location.pathname + location.search) {
+        history.replaceState(state, "", url);
+      } else {
+        history.pushState(state, "", url);
+      }
+      showResults(state);
+      if (!initial) window.scrollTo({top: 0, behavior: "instant"});
+    } catch (error) {
+      if (!controller.signal.aborted) searchStatus.textContent = error.message;
+    } finally {
+      if (pendingSearch === controller) {
+        pendingSearch = null;
+        setBusy(false);
+      }
+    }
+  }
+
+  function loadLocation() {
+    const params = new URLSearchParams(location.search);
+    const page = Number(document.querySelector("main").dataset.page);
+    const query = isDiscover ? "" : (params.get("q") || "").trim();
+    const feed = isDiscover ? params.get("feed") || "latest" : "";
+    searchInput.value = query;
+    if (query || feed) runSearch(query, page, feed, true);
+  }
+
+  window.addEventListener("popstate", event => {
+    pendingSearch?.abort();
+    pendingSearch = null;
+    setBusy(false);
+    if (event.state?.result) {
+      showResults(event.state);
+    } else {
+      currentSearch = null;
+      searchResults.replaceChildren();
+      searchPages.hidden = true;
+      searchStatus.textContent = "";
+      loadLocation();
+    }
+  });
+
+  function goToPage(page) {
+    runSearch(currentSearch.query, page, currentSearch.feed);
+  }
+
+  searchForm.addEventListener("submit", event => {
+    event.preventDefault();
+    const query = searchInput.value.trim();
+    if (query) runSearch(query, 1);
+  });
+  previousPage.addEventListener("click", () => goToPage(currentSearch.result.page - 1));
+  nextPage.addEventListener("click", () => goToPage(currentSearch.result.page + 1));
+  feedButtons.forEach(button => button.addEventListener("click", () => runSearch("", 1, button.dataset.feed)));
+
+  function addTag(tag) {
+    const input = document.querySelector("#search-query");
+    const name = /^[\p{L}\p{N}_-]+$/u.test(tag.name) ? tag.name : JSON.stringify(tag.name);
+    const token = `${tag.type}:${name}`;
+    const tokens = input.value.match(/(?:[^\s"]|"[^"\\]*(?:\\.[^"\\]*)*")+/g) || [];
+    if (tokens.includes(token)) {
+      searchStatus.textContent = "搜索框已有此标签";
+      return;
+    }
+    const next = [input.value.trim(), token].filter(Boolean).join(" ");
+    if (next.length > input.maxLength) {
+      searchStatus.textContent = "添加后会超出搜索框长度";
+      return;
+    }
+    input.value = next;
+    searchStatus.textContent = `已添加 ${token}`;
+  }
+
+  const tagPicker = document.querySelector("#tag-picker");
+  const tagQuery = document.querySelector("#tag-query");
+  const tagType = document.querySelector("#tag-type");
+  const tagResults = document.querySelector("#tag-results");
+  const syncButton = document.querySelector("#tag-sync");
+  const syncStatus = document.querySelector("#tag-sync-status");
+  let suggestionSequence = 0;
+
+  async function loadSuggestions() {
+    const sequence = ++suggestionSequence;
+    const params = new URLSearchParams({q: tagQuery.value, type: tagType.value});
+    try {
+      const response = await fetch(`/api/tags?${params}`, {cache: "no-store"});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "本地标签查询失败");
+      if (sequence !== suggestionSequence) return;
+      const results = data.results.map(tag => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "tag-choice";
+        button.textContent = `${tag.type}: ${tag.name}`;
+        button.addEventListener("click", () => addTag(tag));
+        return button;
+      });
+      tagResults.replaceChildren(...(results.length ? results : ["本地没有匹配标签"]));
+    } catch (error) {
+      if (sequence === suggestionSequence) tagResults.textContent = error.message;
+    }
+  }
+
+  let lastTagCount = -1;
+  function showSync(sync) {
+    const position = sync.type
+      ? ` · ${sync.category + 1}/${sync.types.length} ${sync.type} 第 ${sync.page} 页${sync.pages ? ` / ${sync.pages}` : ""}`
+      : "";
+    const statuses = {idle: "可开始全量同步", running: "正在同步", failed: "同步失败", done: "同步完成"};
+    const wait = sync.retry_at > Date.now() / 1000
+      ? ` · ${new Date(sync.retry_at * 1000).toLocaleTimeString()} 后重试`
+      : "";
+    syncStatus.textContent = `本地 ${sync.count} 条 · ${statuses[sync.status]}${sync.status === "idle" ? "" : position}${sync.error ? ` · ${sync.error}` : ""}${wait}`;
+    syncButton.disabled = sync.status === "running";
+    syncButton.textContent = sync.status === "failed" ? "继续同步" : sync.status === "done" ? "重新同步" : "同步标签";
+    if (sync.count !== lastTagCount && tagPicker.open) loadSuggestions();
+    lastTagCount = sync.count;
+  }
+
+  async function pollSync() {
+    try {
+      const response = await fetch("/api/tags/sync", {cache: "no-store"});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      showSync(await response.json());
+    } catch (error) {
+      syncStatus.textContent = `读取同步状态失败：${error.message}`;
+    } finally {
+      setTimeout(pollSync, 3000);
+    }
+  }
+
+  syncButton.addEventListener("click", async () => {
+    syncButton.disabled = true;
+    try {
+      showSync(await post("/api/tags/sync", {}));
+    } catch (error) {
+      syncStatus.textContent = error.message;
+      syncButton.disabled = false;
+    }
+  });
+  tagPicker.addEventListener("toggle", () => { if (tagPicker.open) loadSuggestions(); });
+  tagQuery.addEventListener("input", loadSuggestions);
+  tagType.addEventListener("change", loadSuggestions);
+
+  document.querySelector("#add").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const links = document.querySelector("#links");
+    const button = event.submitter;
+    button.disabled = true;
+    try {
+      const result = await post("/api/jobs", {links: links.value});
+      message.textContent = `已添加 ${result.added} 项，已有 ${result.existing} 项。`;
+      links.value = "";
+    } catch (error) {
+      message.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  function jobElement(job) {
+    const item = document.createElement("li");
+    const title = document.createElement("strong");
+    title.textContent = job.title ? `#${job.id} · ${job.title}` : `#${job.id}`;
+    const status = document.createElement("p");
+    status.className = "status";
+    const state = {queued: "排队中", running: "进行中", failed: "失败", done: "已完成"};
+    status.textContent = [state[job.status], job.stage, job.error].filter(Boolean).join(" · ");
+    if (job.status === "queued" && job.retry_at > Date.now() / 1000) {
+      status.textContent += ` · ${new Date(job.retry_at * 1000).toLocaleTimeString()} 后重试`;
+    }
+    item.append(title, status);
+    if (job.total) {
+      const progress = document.createElement("progress");
+      progress.max = job.total;
+      progress.value = job.done;
+      progress.setAttribute("aria-label", `${job.done}/${job.total} 页`);
+      status.textContent += ` · ${job.done}/${job.total} 页`;
+      item.append(progress);
+    }
+    if (job.status === "failed") {
+      const retry = document.createElement("button");
+      retry.textContent = "重试";
+      retry.addEventListener("click", async () => {
+        retry.disabled = true;
+        try {
+          await post(`/api/jobs/${job.id}/retry`, {});
+        } catch (error) {
+          message.textContent = error.message;
+          retry.disabled = false;
+        }
+      });
+      item.append(retry);
+    }
+    return item;
+  }
+
+  async function refresh() {
+    try {
+      const response = await fetch("/api/jobs", {cache: "no-store"});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const result = await response.json();
+      const settings = result.settings;
+      document.querySelector("#settings").textContent = settings.error ||
+        `书库目录：${settings.images_dir} · ${settings.has_api_key ? "已配置 API Key" : "匿名请求"}`;
+      connection.textContent = result.jobs.length ? "" : "暂无任务";
+      const snapshot = JSON.stringify(result.jobs);
+      if (lastJobs !== snapshot) {
+        list.replaceChildren(...result.jobs.map(jobElement));
+        lastJobs = snapshot;
+      }
+    } catch (error) {
+      connection.textContent = `读取任务失败：${error.message}`;
+    } finally {
+      setTimeout(refresh, 1500);
+    }
+  }
+  loadLocation();
+  if (!isDiscover) {
+    pollSync();
+    refresh();
+  }
+</script>
+</body>
+</html>

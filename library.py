@@ -93,22 +93,45 @@ def image_pages(folder):
     )
 
 
+def image_signature(folder):
+    pages = image_pages(folder)
+    if not pages:
+        return None
+    digest = hashlib.sha256()
+    size = 0
+    for page in pages:
+        stat = page.stat()
+        digest.update(repr((page.relative_to(folder).as_posix(), stat.st_mtime_ns, stat.st_size)).encode())
+        size += stat.st_size
+    return int.from_bytes(digest.digest()[:7], "big"), size
+
+
+def register_image_book(database, root, folder, album_id, tags):
+    signature = image_signature(root / folder)
+    if signature is None:
+        raise ValueError("下载目录没有可入库的图片")
+    with connect(database) as conn:
+        book = conn.execute("""
+            INSERT INTO books(source, path, mtime, size, status, album, album_source)
+            VALUES (?, ?, ?, ?, 'indexed', ?, 'nhentai')
+            ON CONFLICT(source, path) DO UPDATE SET
+                mtime=excluded.mtime, size=excluded.size, status=excluded.status,
+                album=excluded.album, album_source=excluded.album_source
+            RETURNING id
+        """, ("images:" + str(root), folder, *signature, str(album_id))).fetchone()
+        conn.execute("DELETE FROM book_tags WHERE book_id = ?", (book["id"],))
+        conn.executemany("INSERT OR IGNORE INTO book_tags VALUES (?, ?, ?)",
+                         ((book["id"], kind, name) for kind, names in tags.items() for name in names))
+
+
 def discover(source, root):
     files = {}
     if source.startswith("images:"):
         for folder in root.iterdir():
-            if folder.is_symlink() or not folder.is_dir():
+            if folder.name == ".nhentai-downloads" or folder.is_symlink() or not folder.is_dir():
                 continue
-            pages = image_pages(folder)
-            if pages:
-                digest = hashlib.sha256()
-                size = 0
-                for page in pages:
-                    stat = page.stat()
-                    digest.update(repr((page.relative_to(folder).as_posix(),
-                                        stat.st_mtime_ns, stat.st_size)).encode())
-                    size += stat.st_size
-                files[folder.name] = (int.from_bytes(digest.digest()[:7], "big"), size)
+            if signature := image_signature(folder):
+                files[folder.name] = signature
     else:
         extension = ".zip" if source.startswith("zips:") else ".pdf"
         for path in root.rglob("*"):
@@ -122,7 +145,6 @@ def discover(source, root):
 
 
 def scan(sources, database):
-    discovered = {source: discover(source, root) for source, root in sources.items()}
     with connect(database) as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript("""
@@ -207,13 +229,15 @@ def scan(sources, database):
                 );
             COMMIT;
         """)
+        conn.execute("BEGIN IMMEDIATE")
         columns = {column["name"] for column in conn.execute("PRAGMA table_info(books)")}
         if "favorite" not in columns:
             conn.execute("ALTER TABLE books ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0")
         if "album_source" not in columns:
             conn.execute("ALTER TABLE books ADD COLUMN album_source TEXT")
             conn.execute("UPDATE books SET album_source = 'jm' WHERE album IS NOT NULL")
-        for source, files in discovered.items():
+        for source, root in sources.items():
+            files = discover(source, root)
             existing = conn.execute("SELECT * FROM books WHERE source = ?", (source,))
             for row in existing.fetchall():
                 signature = files.get(row["path"])
@@ -342,8 +366,9 @@ def index_pending(sources, database, client_factory, refresh=False, retry_failed
 
         with connect(database) as conn:
             updated = conn.execute(
-                "UPDATE books SET status = ?, album = ?, album_source = ? WHERE id = ?",
-                (status, album.album_id if album else None, album_source if album else None, book["id"]),
+                "UPDATE books SET status = ?, album = ?, album_source = ? WHERE id = ? AND status = ?",
+                (status, album.album_id if album else None, album_source if album else None,
+                 book["id"], book["status"]),
             )
             if not updated.rowcount:
                 continue

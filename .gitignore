@@ -29,3 +29,15 @@
 !/docs/auto-scroll-example.png
 !/docs/settings-example.png
 !/docs/tag-merge-example.png
+!/downloader/
+/downloader/*
+!/downloader/__init__.py
+!/downloader/__main__.py
+!/downloader/media.py
+!/downloader/catalog.py
+!/downloader/static/
+/downloader/static/*
+!/downloader/static/downloader.css
+!/downloader/templates/
+/downloader/templates/*
+!/downloader/templates/index.html

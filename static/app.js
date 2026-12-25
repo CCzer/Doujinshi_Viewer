@@ -758,9 +758,11 @@ async function refresh() {
       indexing = running;
       books = updated;
       renderLibrary();
+      route();
     }
-    route();
-    if (running) refreshTimer = setTimeout(refresh, 2500);
+    if (running || !document.hidden) {
+      refreshTimer = setTimeout(refresh, running ? 2500 : 10000);
+    }
   } catch {
     if (sequence !== refreshSequence) return;
     initialized = false;
@@ -768,6 +770,14 @@ async function refresh() {
     refreshTimer = setTimeout(refresh, 5000);
   }
 }
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && byId("setup").hidden) refresh();
+});
+const downloaderUrl = new URL(window.location.origin);
+downloaderUrl.protocol = "http:";
+downloaderUrl.port = "8099";
+byId("downloader-link").href = downloaderUrl.href;
+
 const libraryRefreshButton = byId("library-refresh");
 const libraryRefreshStatus = byId("library-refresh-status");
 
