@@ -1,7 +1,9 @@
 {
-  "pdf_dir": "books/pdf",
-  "images_dir": "books/images",
-  "zip_dir": "books/zip",
+  "pdf_dirs": ["books/pdf"],
+  "images_dirs": ["books/images"],
+  "zip_dirs": ["books/zip"],
+  "split_images": false,
+  "fuzzy_jm": false,
   "jm_username": "",
   "jm_password": "",
   "nhentai_api_key": ""

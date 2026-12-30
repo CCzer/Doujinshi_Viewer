@@ -11,8 +11,9 @@ from urllib.error import HTTPError, URLError
 
 from flask import Flask, jsonify, render_template, request, send_from_directory
 
-from library import register_image_book, scan
+from library import init_database, register_image_book
 from nhentai import viewer_tags
+from settings import folder_list
 
 from .catalog import Catalog, TAG_TYPES
 from .media import FORMATS, POPULAR_FEEDS, DownloadClient, gallery_pages
@@ -25,12 +26,13 @@ GALLERY = re.compile(r"(?:https://nhentai\.net/g/)?([1-9][0-9]{0,11})/?")
 
 def read_config(path, base):
     config = json.loads(path.read_text(encoding="utf-8"))
-    if not config.get("images_dir"):
+    paths = folder_list(config, "images_dirs")
+    if not paths:
         raise ValueError("请在 Viewer 中配置图片书库目录")
-    root = (base / Path(config["images_dir"]).expanduser()).resolve(strict=True)
+    root = (base / Path(paths[0]).expanduser()).resolve(strict=True)
     if not root.is_dir():
         raise ValueError("Viewer 图片书库路径不是目录")
-    return root, config.get("nhentai_api_key", "").strip()
+    return root, config.get("nhentai_api_key", "").strip(), config.get("split_images", False)
 
 
 def folder_name(title, gallery_id):
@@ -66,19 +68,19 @@ class Queue:
         with self.open() as db, db:
             db.execute(f"UPDATE jobs SET {assignments} WHERE id=?", (*fields.values(), gallery_id))
 
-    def index_download(self, gallery_id, root, folder, tags):
+    def index_download(self, gallery_id, root, folder, tags, split):
         self.update(gallery_id, stage="写入 Viewer 书库")
-        register_image_book(self.viewer_database, root, folder, gallery_id, tags)
+        register_image_book(self.viewer_database, root, folder, gallery_id, tags, split)
         self.update(gallery_id, status="done", stage="已入库")
         LOG.info("任务 %s：已入库 %s", gallery_id, folder)
 
-    def download(self, job, client, root):
+    def download(self, job, client, root, split=False):
         gallery_id = job["id"]
         marker = root / job["folder"] / ".nhentai-complete"
         if job["folder"] and marker.is_file():
             saved = marker.read_text(encoding="utf-8")
             tags = json.loads(saved) if saved else viewer_tags(client.gallery(gallery_id))
-            self.index_download(gallery_id, root, job["folder"], tags)
+            self.index_download(gallery_id, root, job["folder"], tags, split)
             return
 
         gallery = client.gallery(gallery_id)
@@ -105,7 +107,7 @@ class Queue:
             raise FileExistsError(f"目标目录已存在：{folder}")
         (staging / ".nhentai-complete").write_text(json.dumps(tags, ensure_ascii=False), encoding="utf-8")
         staging.rename(target)
-        self.index_download(gallery_id, root, folder, tags)
+        self.index_download(gallery_id, root, folder, tags, split)
 
     def run(self):
         client = None
@@ -125,10 +127,10 @@ class Queue:
                 continue
             gallery_id = job["id"]
             try:
-                root, key = read_config(self.config, self.base)
+                root, key, split = read_config(self.config, self.base)
                 if client is None or client.api_key != key:
                     client = DownloadClient(key)
-                self.download(job, client, root)
+                self.download(job, client, root, split)
             except HTTPError as error:
                 message = f"nHentai 返回 HTTP {error.code}"
                 if error.code == 429:
@@ -203,7 +205,7 @@ def create_app(queue):
         if not search_lock.acquire(blocking=False):
             return jsonify(error="已有搜索请求正在处理，请稍后再试"), 429
         try:
-            _, key = read_config(queue.config, queue.base)
+            _, key, _ = read_config(queue.config, queue.base)
             if search_client is None or search_client.api_key != key:
                 search_client = DownloadClient(key)
                 feed_cache.clear()
@@ -231,7 +233,7 @@ def create_app(queue):
     @app.get("/api/jobs")
     def jobs():
         try:
-            root, key = read_config(queue.config, queue.base)
+            root, key, _ = read_config(queue.config, queue.base)
             settings = {"images_dir": str(root), "has_api_key": bool(key)}
         except (OSError, ValueError) as error:
             settings = {"error": str(error)}
@@ -292,7 +294,7 @@ def main():
             parser.error("该任务数据库已有下载器进程在使用")
         queue = Queue(args.db, args.config.resolve(), args.viewer_base.resolve(), args.viewer_db.resolve())
         queue.viewer_database.parent.mkdir(parents=True, exist_ok=True)
-        scan({}, queue.viewer_database)
+        init_database(queue.viewer_database)
         Thread(target=queue.run, daemon=True, name="nhentai-queue").start()
         create_app(queue).run(host=args.host, port=args.port, threaded=True)
 

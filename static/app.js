@@ -107,7 +107,7 @@ function renderLibrary() {
   const unresolved = books.filter(book => !["pending", "indexed", "manual"].includes(book.status)).length;
   byId("summary").textContent = [
     books.length + " 本同人志",
-    indexing ? "正在更新标签" : "",
+    indexing ? "正在更新书库" : "",
     pending ? pending + " 本待索引" : "",
     unresolved ? unresolved + " 本标签待确认" : "",
   ].filter(Boolean).join(" · ");
@@ -744,6 +744,56 @@ window.addEventListener("hashchange", () => {
   if (byId("setup").hidden && initialized) route();
 });
 
+const jobBanner = byId("job");
+const jobFill = byId("job-fill");
+const jobText = byId("job-text");
+let jobPhase = "";
+let statusTimer = null;
+
+function showJob(status) {
+  let label = "";
+  const count = status.total ? " " + status.done + "/" + status.total : "…";
+  if (status.phase === "discover") label = "正在扫描文件夹" + count;
+  if (status.phase === "scan") label = "正在写入书库" + count;
+  if (status.phase === "index") label = "正在匹配标签" + count;
+  if (status.queued) label += " · 已有任务排队";
+  if (status.error) label = status.error;
+  jobBanner.classList.toggle("error", Boolean(status.error));
+  if (!label) {
+    jobBanner.hidden = true;
+    return;
+  }
+  jobBanner.hidden = false;
+  jobText.textContent = label;
+  jobFill.parentElement.hidden = Boolean(status.error);
+  if (status.total > 0 && (status.phase === "scan" || status.phase === "index")) {
+    jobFill.classList.remove("indeterminate");
+    jobFill.style.width = Math.min(100, Math.round(status.done * 100 / status.total)) + "%";
+  } else {
+    jobFill.classList.add("indeterminate");
+    jobFill.style.width = "100%";
+  }
+}
+
+let statusSequence = 0;
+async function pollStatus() {
+  clearTimeout(statusTimer);
+  const sequence = ++statusSequence;
+  try {
+    const response = await fetch("/api/status", {cache: "no-store"});
+    if (!response.ok) throw new Error("status");
+    const status = await response.json();
+    if (sequence !== statusSequence) return;
+    const wasBusy = Boolean(jobPhase);
+    jobPhase = status.phase || "";
+    showJob(status);
+    if (status.running) statusTimer = setTimeout(pollStatus, 800);
+    else if (wasBusy || indexing) refresh();
+  } catch {
+    if (sequence === statusSequence) statusTimer = setTimeout(pollStatus, 3000);
+  }
+}
+
 async function refresh() {
   clearTimeout(refreshTimer);
   const sequence = ++refreshSequence;
@@ -753,6 +803,7 @@ async function refresh() {
     const updated = await response.json();
     if (sequence !== refreshSequence) return;
     const running = response.headers.get("X-Indexing") === "1";
+    if (!initialized || (running && !indexing)) pollStatus();
     if (!initialized || indexing !== running || JSON.stringify(books) !== JSON.stringify(updated)) {
       initialized = true;
       indexing = running;
@@ -793,9 +844,8 @@ libraryRefreshButton.addEventListener("click", async () => {
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "刷新书库失败");
-    libraryRefreshStatus.textContent = result.queued
-      ? "书库已扫描。当前标签任务结束后会处理新书并重试失败项目。"
-      : "书库已扫描。";
+    libraryRefreshStatus.hidden = true;
+    pollStatus();
     await refresh();
   } catch (error) {
     libraryRefreshStatus.textContent = error.message;
@@ -1075,6 +1125,117 @@ const settingsForm = byId("settings-form");
 const settingsStatus = byId("settings-status");
 let adminPassword = "";
 
+const DIR_FIELDS = {pdf_dirs: "pdf-dirs", images_dirs: "images-dirs", zip_dirs: "zip-dirs"};
+
+function dirRow(container, value) {
+  const row = document.createElement("div");
+  row.className = "dir-row";
+  const input = document.createElement("input");
+  input.type = "text";
+  input.value = value || "";
+  const type = container.id.replace("setup-", "").replace("-dirs", "");
+  input.placeholder = "books/" + type;
+  input.setAttribute("aria-label", ({pdf: "PDF", images: "图片", zip: "ZIP"})[type] + " 路径");
+  input.spellcheck = false;
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "dir-remove";
+  remove.textContent = "删除";
+  remove.setAttribute("aria-label", "删除这个路径");
+  remove.addEventListener("click", () => {
+    row.remove();
+    if (!container.children.length) container.append(dirRow(container, ""));
+  });
+  row.append(input, remove);
+  return row;
+}
+
+function setDirs(container, values) {
+  const list = (values || []).filter(value => typeof value === "string" && value.trim());
+  container.replaceChildren(...(list.length ? list : [""]).map(value => dirRow(container, value)));
+}
+
+function readDirs(container) {
+  return [...container.querySelectorAll(".dir-row input")]
+    .map(input => input.value.trim()).filter(Boolean);
+}
+
+function pathSettings(prefix = "") {
+  const target = {split_images: byId(prefix + "split-images").checked};
+  for (const field of Object.keys(DIR_FIELDS)) {
+    const id = prefix + DIR_FIELDS[field];
+    target[field] = readDirs(byId(id));
+  }
+  return target;
+}
+
+document.addEventListener("click", event => {
+  const button = event.target.closest(".dir-add");
+  if (!button) return;
+  const container = byId(button.dataset.target);
+  const row = dirRow(container, "");
+  container.append(row);
+  row.querySelector("input").focus();
+});
+
+const previewDialog = byId("preview-dialog");
+const previewBody = byId("preview-body");
+const previewSummary = byId("preview-summary");
+
+function renderPreview(result) {
+  previewBody.replaceChildren();
+  previewSummary.textContent = result.total
+    ? "共识别到 " + result.total + " 本，确认无误后再保存并扫描。"
+    : "没有识别到书籍，请检查路径是否正确。";
+  const kinds = {pdf: "PDF", images: "图片", zips: "ZIP"};
+  if (!result.sources.length) {
+    showMessage(previewBody, "还没有配置任何路径");
+    return;
+  }
+  for (const source of result.sources) {
+    const section = document.createElement("section");
+    const title = document.createElement("h3");
+    title.textContent = (kinds[source.kind] || source.kind) + " · " + source.count + " 本";
+    const root = document.createElement("p");
+    root.className = "preview-path";
+    root.textContent = source.root;
+    const names = document.createElement("p");
+    names.className = "preview-names";
+    names.textContent = source.count ? source.names.join(" · ") + (source.truncated ? " …" : "") : "（空）";
+    section.append(title, root, names);
+    previewBody.append(section);
+  }
+}
+
+let previewSequence = 0;
+async function runPreview(prefix) {
+  const sequence = ++previewSequence;
+  const payload = pathSettings(prefix);
+  previewSummary.textContent = "正在识别书籍，请稍候…";
+  previewBody.replaceChildren();
+  previewDialog.showModal();
+  try {
+    const headers = {"Content-Type": "application/json"};
+    if (adminPassword) headers["X-Admin-Password"] = encodeURIComponent(adminPassword);
+    const response = await fetch("/api/preview", {
+      method: "POST", headers, body: JSON.stringify(payload), cache: "no-store",
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || "预览失败");
+    if (sequence === previewSequence) renderPreview(result);
+  } catch (error) {
+    if (sequence === previewSequence) previewSummary.textContent = error.message;
+  }
+}
+
+previewDialog.addEventListener("close", () => {
+  previewSequence++;
+  previewBody.replaceChildren();
+});
+byId("preview-close").addEventListener("click", () => previewDialog.close());
+byId("settings-preview").addEventListener("click", () => runPreview(""));
+byId("setup-preview").addEventListener("click", () => runPreview("setup-"));
+
 function settingsRequest(values) {
   const headers = {};
   if (adminPassword) headers["X-Admin-Password"] = encodeURIComponent(adminPassword);
@@ -1090,9 +1251,9 @@ function settingsRequest(values) {
 function showSettings(config) {
   settingsAuth.hidden = true;
   settingsForm.hidden = false;
-  byId("pdf-dir").value = config.pdf_dir;
-  byId("images-dir").value = config.images_dir;
-  byId("zip-dir").value = config.zip_dir;
+  for (const [field, id] of Object.entries(DIR_FIELDS)) setDirs(byId(id), config[field]);
+  byId("split-images").checked = config.split_images;
+  byId("fuzzy-jm").checked = config.fuzzy_jm;
   byId("jm-username").value = config.jm_username;
   byId("jm-password").value = "";
   byId("jm-password").placeholder = config.has_password ? "已保存，留空保留" : "";
@@ -1146,9 +1307,9 @@ settingsForm.addEventListener("submit", async event => {
   buttons.forEach(button => { button.disabled = true; });
   try {
     const response = await settingsRequest({
-      pdf_dir: byId("pdf-dir").value,
-      images_dir: byId("images-dir").value,
-      zip_dir: byId("zip-dir").value,
+      ...pathSettings(),
+      fuzzy_jm: byId("fuzzy-jm").checked,
+      rescan: event.submitter?.value === "rescan",
       jm_username: byId("jm-username").value,
       jm_password: byId("jm-password").value,
       nhentai_api_key: byId("nhentai-api-key").value.trim(),
@@ -1162,7 +1323,10 @@ settingsForm.addEventListener("submit", async event => {
     const config = await response.json();
     if (settings.open) {
       showSettings(config);
-      settingsStatus.textContent = "配置已保存。标签更新进度可在书库查看。";
+      pollStatus();
+      settingsStatus.textContent = config.scan_started
+        ? "配置已保存，" + (config.queued ? "任务已排队。" : "可在书库查看更新进度。")
+        : "配置已保存。";
     }
     refresh();
   } catch (error) {
@@ -1177,12 +1341,14 @@ const setupPanels = [...setupForm.querySelectorAll(".setup-panel")];
 const setupNext = byId("setup-next");
 const setupError = byId("setup-error");
 let setupStep = 0;
+let canPreview = false;
 
 function showSetupStep(step) {
   setupStep = step;
   setupPanels.forEach((panel, index) => { panel.hidden = index !== step; });
   byId("setup-step").textContent = "第 " + (step + 1) + " 步，共 " + setupPanels.length + " 步";
   byId("setup-back").hidden = step === 0;
+  byId("setup-preview").hidden = !canPreview || step < 2;
   setupNext.textContent = step === setupPanels.length - 1 ? "保存配置" : "下一步";
   setupPanels[step].querySelector("input").focus();
 }
@@ -1229,9 +1395,8 @@ setupForm.addEventListener("submit", async event => {
         jm_username: username,
         jm_password: password,
         nhentai_api_key: byId("setup-nhentai-api-key").value.trim(),
-        pdf_dir: byId("setup-pdf-dir").value,
-        images_dir: byId("setup-images-dir").value,
-        zip_dir: byId("setup-zip-dir").value,
+        ...pathSettings("setup-"),
+        fuzzy_jm: byId("setup-fuzzy-jm").checked,
       }),
     });
     if (response.status === 409) {
@@ -1240,8 +1405,7 @@ setupForm.addEventListener("submit", async event => {
     }
     const result = await response.json();
     if (!response.ok) {
-      const fields = ["pdf_dir", "images_dir", "zip_dir"];
-      const field = fields.findIndex(name => result.error?.endsWith(name));
+      const field = Object.keys(DIR_FIELDS).findIndex(name => result.error?.includes(name));
       if (field >= 0) showSetupStep(field + 2);
       throw new Error(result.error || "保存配置失败");
     }
@@ -1265,9 +1429,9 @@ async function initialize() {
       if (state.restart_required) showRestartMessage();
       else {
         setupForm.hidden = false;
-        for (const name of ["pdf", "images", "zip"]) {
-          const input = byId("setup-" + name + "-dir");
-          input.value = state.default_paths[name + "_dir"] ?? "";
+        canPreview = state.can_preview;
+        for (const [field, id] of Object.entries(DIR_FIELDS)) {
+          setDirs(byId("setup-" + id), state.default_paths[field]);
         }
         showSetupStep(0);
       }

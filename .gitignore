@@ -42,3 +42,15 @@
 !/downloader/templates/
 /downloader/templates/*
 !/downloader/templates/index.html
+!/tests/
+/tests/*
+!/tests/test_*.py
+!/desktop.py
+!/instance.py
+!/DoujinshiViewer.spec
+!/requirements-desktop.txt
+!/start.bat
+!/stop.bat
+!/tools/
+/tools/*
+!/tools/make_icon.py
