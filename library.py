@@ -1,11 +1,15 @@
 import logging
 import hashlib
+import os
 import re
 import sqlite3
 import unicodedata
 from contextlib import contextmanager
+from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
+
+from settings import SPLIT_PREFIX, image_source
 
 TAG_GROUPS = ("works", "actors", "tags", "authors")
 BRACKETS = re.compile(r"\[[^\[\]]*\]|\([^()]*\)")
@@ -84,17 +88,18 @@ def natural_key(path):
     ], path.as_posix()
 
 
-def image_pages(folder):
+def image_pages(folder, split=False):
+    paths = folder.iterdir() if split else folder.rglob("*")
     return sorted(
-        (path for path in folder.rglob("*") if path.suffix.lower() in IMAGE_TYPES
+        (path for path in paths if path.suffix.lower() in IMAGE_TYPES
          and not path.is_symlink() and path.is_file()
          and path.resolve().is_relative_to(folder)),
         key=lambda path: natural_key(path.relative_to(folder)),
     )
 
 
-def image_signature(folder):
-    pages = image_pages(folder)
+def image_signature(folder, split=False):
+    pages = image_pages(folder, split)
     if not pages:
         return None
     digest = hashlib.sha256()
@@ -106,8 +111,8 @@ def image_signature(folder):
     return int.from_bytes(digest.digest()[:7], "big"), size
 
 
-def register_image_book(database, root, folder, album_id, tags):
-    signature = image_signature(root / folder)
+def register_image_book(database, root, folder, album_id, tags, split=False):
+    signature = image_signature(root / folder, split)
     if signature is None:
         raise ValueError("下载目录没有可入库的图片")
     with connect(database) as conn:
@@ -118,20 +123,48 @@ def register_image_book(database, root, folder, album_id, tags):
                 mtime=excluded.mtime, size=excluded.size, status=excluded.status,
                 album=excluded.album, album_source=excluded.album_source
             RETURNING id
-        """, ("images:" + str(root), folder, *signature, str(album_id))).fetchone()
+        """, (image_source(root, split), folder, *signature, str(album_id))).fetchone()
         conn.execute("DELETE FROM book_tags WHERE book_id = ?", (book["id"],))
         conn.executemany("INSERT OR IGNORE INTO book_tags VALUES (?, ?, ?)",
                          ((book["id"], kind, name) for kind, names in tags.items() for name in names))
 
 
+def book_name(path, root):
+    return Path(path).name or root.name or root.anchor
+
+
+def image_folders(root, split):
+    if not split:
+        for folder in root.iterdir():
+            if (folder.name != ".nhentai-downloads" and not folder.is_symlink()
+                    and folder.is_dir() and folder.resolve().is_relative_to(root)):
+                yield folder
+        return
+
+    def raise_error(error):
+        raise error
+
+    for current, directories, filenames in os.walk(root, onerror=raise_error):
+        folder = Path(current)
+        directories[:] = sorted(
+            name for name in directories if name != ".nhentai-downloads"
+            and not (folder / name).is_symlink()
+            and (folder / name).resolve().is_relative_to(root)
+        )
+        if any(Path(name).suffix.lower() in IMAGE_TYPES for name in filenames):
+            yield folder
+
+
 def discover(source, root):
+    if not root.is_dir():
+        raise FileNotFoundError(root)
     files = {}
     if source.startswith("images:"):
-        for folder in root.iterdir():
-            if folder.name == ".nhentai-downloads" or folder.is_symlink() or not folder.is_dir():
-                continue
-            if signature := image_signature(folder):
-                files[folder.name] = signature
+        split = source.startswith(SPLIT_PREFIX)
+        for folder in image_folders(root, split):
+            if signature := image_signature(folder, split):
+                relative = "" if folder == root else folder.relative_to(root).as_posix()
+                files[relative] = signature
     else:
         extension = ".zip" if source.startswith("zips:") else ".pdf"
         for path in root.rglob("*"):
@@ -144,7 +177,7 @@ def discover(source, root):
     return files
 
 
-def scan(sources, database):
+def init_database(database):
     with connect(database) as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript("""
@@ -236,31 +269,54 @@ def scan(sources, database):
         if "album_source" not in columns:
             conn.execute("ALTER TABLE books ADD COLUMN album_source TEXT")
             conn.execute("UPDATE books SET album_source = 'jm' WHERE album IS NOT NULL")
-        for source, root in sources.items():
+
+
+def scan(sources, database, report=None):
+    with connect(database) as conn:
+        for position, (source, root) in enumerate(sources.items()):
+            if report:
+                report("discover", position, len(sources))
+            # Take the snapshot before discovery. A concurrent download may add
+            # a book while we walk the tree, and must not be pruned by this scan.
+            existing = conn.execute(
+                "SELECT id, path, mtime, size FROM books WHERE source = ?", (source,)
+            ).fetchall()
             files = discover(source, root)
-            existing = conn.execute("SELECT * FROM books WHERE source = ?", (source,))
-            for row in existing.fetchall():
-                signature = files.get(row["path"])
-                if signature == (row["mtime"], row["size"]):
-                    continue
-                overrides = conn.execute("""
-                    SELECT kind, name, present FROM tag_overrides WHERE book_id = ?
-                """, (row["id"],)).fetchall() if signature is not None else []
-                conn.execute("DELETE FROM books WHERE id = ?", (row["id"],))
-                if overrides:
-                    book_id = conn.execute("""
+            total = len(existing) + len(files)
+            if report:
+                report("scan", 0, total)
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for done, row in enumerate(existing, 1):
+                    if report and done % 100 == 0:
+                        report("scan", done, total)
+                    signature = files.get(row["path"])
+                    if signature == (row["mtime"], row["size"]):
+                        continue
+                    if signature is None:
+                        conn.execute("DELETE FROM books WHERE id = ? AND mtime = ? AND size = ?",
+                                     (row["id"], row["mtime"], row["size"]))
+                        continue
+                    # Preserve favorites and manual overrides when the content changes.
+                    updated = conn.execute("""
+                        UPDATE books SET mtime=?, size=?, status='pending', album=NULL, album_source=NULL
+                        WHERE id=? AND mtime=? AND size=?
+                    """, (*signature, row["id"], row["mtime"], row["size"]))
+                    if updated.rowcount:
+                        conn.execute("DELETE FROM book_tags WHERE book_id = ?", (row["id"],))
+                items = list(files.items())
+                for start in range(0, len(items), 200):
+                    batch = items[start:start + 200]
+                    conn.executemany("""
                         INSERT INTO books(source, path, mtime, size) VALUES (?, ?, ?, ?)
-                    """, (source, row["path"], *signature)).lastrowid
-                    conn.executemany("INSERT INTO tag_overrides VALUES (?, ?, ?, ?)",
-                                     ((book_id, *entry) for entry in overrides))
-            conn.executemany("""
-                INSERT INTO books(source, path, mtime, size) VALUES (?, ?, ?, ?)
-                ON CONFLICT(source, path) DO NOTHING
-            """, ((source, path, *signature) for path, signature in files.items()))
-            conn.execute("""
-                INSERT OR IGNORE INTO book_tags(book_id, kind, name)
-                SELECT id, 'tags', '未分类' FROM books WHERE source = ? AND status = 'unmatched'
-            """, (source,))
+                        ON CONFLICT(source, path) DO NOTHING
+                    """, ((source, path, *signature) for path, signature in batch))
+                    if report:
+                        report("scan", len(existing) + start + len(batch), total)
+                conn.execute("""
+                    INSERT OR IGNORE INTO book_tags(book_id, kind, name)
+                    SELECT id, 'tags', '未分类' FROM books WHERE source = ? AND status = 'unmatched'
+                """, (source,))
 
 
 def make_client(credentials):
@@ -276,27 +332,81 @@ def make_client(credentials):
     return client
 
 
-def find_album(client, candidates):
+TRAILING_NUMBER = re.compile(r"(\d+(?:\.\d+)?)$")
+TRAILING_CJK = re.compile(r"([一二三四五六七八九十壹贰貳参參肆伍陆陸柒捌玖拾])$")
+CJK_NUMBERS = {
+    "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+    "十": 10, "壹": 1, "贰": 2, "貳": 2, "参": 3, "參": 3, "肆": 4, "伍": 5, "陆": 6,
+    "陸": 6, "柒": 7, "捌": 8, "玖": 9, "拾": 10,
+}
+
+
+def trailing_volume(key):
+    found = TRAILING_NUMBER.search(key)
+    if found:
+        return found.group(1).lstrip("0") or "0"
+    found = TRAILING_CJK.search(key)
+    if found:
+        return str(CJK_NUMBERS[found.group(1)])
+    return None
+
+
+ROMAN_VOLUME = re.compile(r"(?<![a-z])(viii|vii|iii|ix|iv|vi|ii|v|i|x)$", re.I)
+
+
+def volume_compatible(query, candidate):
+    query, candidate = (unicodedata.normalize("NFKC", name).casefold() for name in (query, candidate))
+    left, right = trailing_volume(query), trailing_volume(candidate)
+    if left is not None and right is not None and left != right:
+        return False
+    roman = [ROMAN_VOLUME.search(text) for text in (query, candidate)]
+    return not all(roman) or roman[0].group() == roman[1].group()
+
+
+def title_score(query, candidate):
+    """Rank near matches after exact title checks."""
+    shorter, longer = sorted((query, candidate), key=len)
+    if len(shorter) < 5:
+        return 0.0
+    if shorter in longer:
+        return 0.6 + 0.4 * len(shorter) / len(longer)
+    matcher = SequenceMatcher(None, query, candidate, autojunk=False)
+    return matcher.ratio()
+
+
+def find_album(client, candidates, fuzzy=False):
+    best_score, best_id = 0, None
     for title in candidates:
         key = title_key(title)
         if not key:
             continue
+        hits = 0
+        score, match = 0, None
         for number in range(1, 4):
             page = client.search_site(search_query=title, page=number)
-            if page.is_single_album:
-                album = page.single_album
-                if key in {title_key(part) for part in titles(album.name)}:
-                    return album, "indexed"
+            single = page.single_album if page.is_single_album else None
+            results = [(single.album_id, single.name)] if single else page
+            for album_id, result_title in results:
+                hits += 1
+                for part in titles(result_title):
+                    other = title_key(part)
+                    if key == other:
+                        return single or client.get_album_detail(str(album_id)), "indexed"
+                    if fuzzy and volume_compatible(title, part):
+                        similarity = title_score(key, other)
+                        if similarity > score:
+                            score, match = similarity, album_id
+            if single or number >= page.page_count:
                 break
-            for album_id, result_title in page:
-                if key in {title_key(part) for part in titles(result_title)}:
-                    return client.get_album_detail(str(album_id)), "indexed"
-            if number >= page.page_count:
-                break
+        if score > best_score and score >= (0.5 if hits <= 6 else 0.55):
+            best_score, best_id = score, match
+    if best_id is not None:
+        return client.get_album_detail(str(best_id)), "indexed"
     return None, "unmatched"
 
 
-def index_pending(sources, database, client_factory, refresh=False, retry_failed=False, nhentai_lookup=None):
+def index_pending(sources, database, client_factory, refresh=False, retry_failed=False,
+                  nhentai_lookup=None, report=None, should_stop=None, fuzzy_jm=False):
     if not sources:
         return
 
@@ -325,15 +435,20 @@ def index_pending(sources, database, client_factory, refresh=False, retry_failed
             except Exception as error:
                 jm_init_error = error
                 raise
-        return find_album(jm_client, candidates)[0]
+        return find_album(jm_client, candidates, fuzzy_jm)[0]
 
     providers = [("jm", lookup_jm)]
     if nhentai_lookup is not None:
         providers.insert(0, ("nhentai", nhentai_lookup))
 
-    for book in pending:
+    for position, book in enumerate(pending):
+        if should_stop and should_stop():
+            return
+        if report:
+            report("index", position, len(pending))
         path = Path(book["path"])
-        title = path.name if book["source"].startswith("images:") else path.stem
+        title = (book_name(path, sources[book["source"]])
+                 if book["source"].startswith("images:") else path.stem)
         candidates = titles(title)
         failed = False
         for album_source, lookup in providers if candidates else ():
@@ -376,3 +491,5 @@ def index_pending(sources, database, client_factory, refresh=False, retry_failed
                 conn.execute("DELETE FROM book_tags WHERE book_id = ?", (book["id"],))
             conn.executemany("INSERT OR IGNORE INTO book_tags VALUES (?, ?, ?)", tags)
         LOG.info("%s %s", status, book["path"])
+    if report:
+        report("index", len(pending), len(pending))

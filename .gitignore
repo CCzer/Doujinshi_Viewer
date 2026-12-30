@@ -42,3 +42,6 @@
 !/downloader/templates/
 /downloader/templates/*
 !/downloader/templates/index.html
+!/tests/
+/tests/*
+!/tests/test_*.py

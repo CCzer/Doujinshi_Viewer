@@ -5,13 +5,12 @@ import lzma
 import os
 import re
 import shutil
-import sqlite3
 import stat
 import subprocess
 import zlib
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from zipfile import BadZipFile, ZipFile
 from urllib.parse import unquote
 
@@ -20,12 +19,15 @@ from PIL import Image, ImageOps
 from flask import Flask, abort, jsonify, request, send_file
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from library import IMAGE_TYPES, TAG_GROUPS, connect, image_pages, index_pending, make_client, natural_key, scan, tag_search_key
+from library import (IMAGE_TYPES, TAG_GROUPS, book_name, connect, discover, image_pages,
+                     index_pending, init_database, make_client, natural_key, scan, tag_search_key)
 from nhentai import NhentaiClient
-from settings import USER_FIELDS, default_paths, load_config, roots, save_config, validate
+from settings import (DIR_FIELDS, OPTIONS, SPLIT_PREFIX, default_paths, load_config, roots,
+                      save_config, user_changes, validate)
 
 BASE = Path(__file__).resolve().parent
 PAGE_SIZE = re.compile(r"^Page\s+(\d+) size:\s+([\d.]+) x ([\d.]+)", re.M)
+PREVIEW_LIMIT = 500
 MAX_ZIP_PAGE_BYTES = 64 * 1024 * 1024
 ZIP_ERRORS = (BadZipFile, RuntimeError, EOFError, lzma.LZMAError, zlib.error)
 PAGE_ROT = re.compile(r"^Page\s+(\d+) rot:\s+(\d+)", re.M)
@@ -50,8 +52,8 @@ def page_sizes(path, mtime, size):
 
 
 @lru_cache(maxsize=128)
-def cached_image_pages(folder, signature):
-    return image_pages(folder)
+def cached_image_pages(folder, signature, split):
+    return image_pages(folder, split)
 
 
 def dimensions_of(source):
@@ -114,38 +116,84 @@ def create_app(config_path, database, no_jm=False, base=BASE):
     setup_required = not config["admin_password_hash"]
     restart_required = False
     sources = {} if setup_required else roots(config, base)
-    index_thread = None
-    retry_queued = False
+    worker = None
+    queued = None
+    stop_index = Event()
+    progress = {}
+    job_error = ""
     nhentai = NhentaiClient(config["nhentai_api_key"])
 
-    def start_index(refresh=False, retry_failed=False):
-        nonlocal index_thread, nhentai
-        if no_jm or not sources:
-            return
-        current_sources = sources
+    def local_setup():
+        return request.remote_addr in ("127.0.0.1", "::1")
+
+    def report(phase, done, total):
+        nonlocal progress
+        # Publish only counters. Paths and credentials require administrator access.
+        progress = {"phase": phase, "done": done, "total": total}
+
+    def start_job(targets, refresh=False, retry_failed=False):
+        """Called under lock. Coalesce overlapping requests into one follow-up job."""
+        nonlocal worker, queued, job_error, nhentai
+        if worker is not None:
+            if queued:
+                previous, full_refresh, retry = queued
+                targets = {**previous, **targets}
+                refresh |= full_refresh
+                retry_failed |= retry
+            queued = (targets, refresh, retry_failed)
+            return True
+
+        current = sources
+        targets = {key: current[key] for key in targets if key in current}
+        if not targets and (no_jm or not current):
+            return False
         credentials = (config["jm_username"], config["jm_password"])
+        fuzzy_jm = config["fuzzy_jm"]
         if nhentai.api_key != config["nhentai_api_key"]:
             nhentai = NhentaiClient(config["nhentai_api_key"])
+        stop_index.clear()
+        job_error = ""
+        report("discover" if targets else "index", 0, 0)
 
-        def run_index():
-            nonlocal index_thread, retry_queued
+        def run():
+            nonlocal worker, queued, job_error, progress
             try:
-                index_pending(current_sources, database, lambda: make_client(credentials),
-                              refresh=refresh, retry_failed=retry_failed, nhentai_lookup=nhentai.find_album)
+                if targets:
+                    scan(targets, database, report)
+                if not no_jm and not stop_index.is_set():
+                    report("index", 0, 0)
+                    index_pending(current, database, lambda: make_client(credentials),
+                                  refresh=refresh, retry_failed=retry_failed,
+                                  nhentai_lookup=nhentai.find_album, fuzzy_jm=fuzzy_jm,
+                                  report=report, should_stop=stop_index.is_set)
+            except Exception:
+                logging.exception("扫描或标签更新失败")
+                job_error = "扫描或标签更新失败，请检查书库目录和日志后重试。"
             finally:
                 with lock:
-                    index_thread = None
-                    if retry_queued:
-                        retry_queued = False
-                        start_index(retry_failed=True)
+                    worker = None
+                    progress = {}
+                    if queued:
+                        follow_up, queued = queued, None
+                        start_job(*follow_up)
 
-        index_thread = Thread(target=run_index, daemon=True)
-        index_thread.start()
+        worker = Thread(target=run, daemon=True)
+        worker.start()
+        return False
 
     if not setup_required:
         database.parent.mkdir(parents=True, exist_ok=True)
-        scan(sources, database)
-        start_index()
+        init_database(database)
+        with lock:
+            start_job(sources)
+
+    @app.get("/api/status")
+    def status():
+        with lock:
+            response = jsonify(running=worker is not None, queued=queued is not None,
+                               error=job_error, **progress)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.route("/api/setup", methods=["GET", "POST"])
     def setup():
@@ -163,7 +211,7 @@ def create_app(config_path, database, no_jm=False, base=BASE):
                 try:
                     updated = validate({
                         **config,
-                        **{key: values[key] for key in USER_FIELDS if key in values},
+                        **user_changes(values),
                         "admin_password_hash": generate_password_hash(password),
                     }, base)
                     save_config(config_path, updated)
@@ -176,6 +224,7 @@ def create_app(config_path, database, no_jm=False, base=BASE):
                 setup_required=setup_required,
                 restart_required=restart_required,
                 default_paths=default_paths(base) if setup_required else {},
+                can_preview=local_setup(),
             )
             response.headers["Cache-Control"] = "no-store"
             return response
@@ -195,12 +244,10 @@ def create_app(config_path, database, no_jm=False, base=BASE):
             if request.method == "POST":
                 if not request.is_json:
                     return jsonify(error="请提交 JSON 配置"), 400
-                if index_thread is not None:
-                    return jsonify(error="标签更新正在进行，请稍后再试"), 409
                 values = request.get_json()
                 if not isinstance(values, dict):
                     return jsonify(error="配置格式无效"), 400
-                updated = {**config, **{key: values[key] for key in USER_FIELDS if key in values}}
+                updated = {**config, **user_changes(values)}
                 if values.get("clear_password") is True:
                     updated["jm_password"] = ""
                 elif values.get("jm_username") == "" and not values.get("jm_password"):
@@ -216,20 +263,62 @@ def create_app(config_path, database, no_jm=False, base=BASE):
                 try:
                     updated = validate(updated, base)
                     updated_sources = roots(updated, base)
-                    scan(updated_sources, database)
                     save_config(config_path, updated)
                 except (ValueError, OSError) as error:
                     return jsonify(error=str(error)), 400
+                added = {key: root for key, root in updated_sources.items() if key not in sources}
                 config, sources = updated, updated_sources
-                start_index(refresh=values.get("refresh") is True, retry_failed=True)
+                if worker is not None:
+                    stop_index.set()
+                start_job(sources if values.get("rescan") is True else added,
+                          refresh=values.get("refresh") is True, retry_failed=True)
 
             response = jsonify(
-                pdf_dir=config["pdf_dir"], images_dir=config["images_dir"], zip_dir=config["zip_dir"],
+                **{key: config[key] for key in (*DIR_FIELDS, *OPTIONS)},
+                scan_started=worker is not None, queued=queued is not None,
                 jm_username=config["jm_username"], has_password=bool(config["jm_password"]),
                 has_nhentai_api_key=bool(config["nhentai_api_key"]),
             )
             response.headers["Cache-Control"] = "no-store"
             return response
+
+    @app.post("/api/preview")
+    def preview():
+        with lock:
+            if setup_required:
+                if not local_setup():
+                    return jsonify(error="首次配置时请在主机上预览书库"), 403
+            else:
+                check_admin()
+            values = request.get_json(silent=True)
+            if not isinstance(values, dict):
+                return jsonify(error="配置格式无效"), 400
+            try:
+                changes = user_changes(values)
+                paths = {key: changes[key] for key in (*DIR_FIELDS, "split_images") if key in changes}
+                preview_sources = roots(validate({**config, **paths}, base), base)
+            except (ValueError, OSError) as error:
+                return jsonify(error=str(error)), 400
+
+        found = []
+        total = 0
+        try:
+            for source, root in preview_sources.items():
+                kind = ("images" if source.startswith("images:")
+                        else "zips" if source.startswith("zips:") else "pdf")
+                files = discover(source, root)
+                names = sorted(book_name(path, root) for path in files)
+                total += len(names)
+                found.append({
+                    "kind": kind, "root": str(root), "count": len(names),
+                    "names": names[:PREVIEW_LIMIT], "truncated": len(names) > PREVIEW_LIMIT,
+                })
+        except OSError as error:
+            logging.warning("扫描预览失败：%s", error)
+            return jsonify(error="无法读取文件夹：" + str(error)), 400
+        response = jsonify(total=total, sources=found)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     def book_path(book_id):
         with lock:
@@ -248,7 +337,7 @@ def create_app(config_path, database, no_jm=False, base=BASE):
             abort(404)
         if not (path.is_dir() if kind == "images" else path.is_file()):
             abort(404)
-        return path, kind, book["mtime"]
+        return path, kind, book["mtime"], book["source"].startswith(SPLIT_PREFIX)
 
     @app.get("/")
     def home():
@@ -256,34 +345,25 @@ def create_app(config_path, database, no_jm=False, base=BASE):
 
     @app.post("/api/library/refresh")
     def refresh_library():
-        nonlocal retry_queued
         if not request.is_json:
             return jsonify(error="请提交 JSON 请求"), 400
         with lock:
             if setup_required or restart_required:
                 return jsonify(error="请完成首次配置并重启 Viewer"), 409
-            try:
-                scan(sources, database)
-            except (OSError, sqlite3.Error) as error:
-                logging.error("扫描书库失败 (%s)", type(error).__name__)
-                return jsonify(error="扫描书库失败，请检查目录和数据库后重试"), 500
-            if index_thread is not None:
-                retry_queued = True
-                return jsonify(queued=True)
-            start_index(retry_failed=True)
-            return jsonify(queued=False, indexing=index_thread is not None)
+            waiting = start_job(sources, retry_failed=True)
+            return jsonify(queued=waiting, indexing=worker is not None)
 
     @app.get("/api/library")
     def library():
         with lock:
-            current = tuple(sources)
-            indexing = index_thread is not None
+            current = sources
+            indexing = worker is not None
         books = {}
         if current:
             placeholders = ",".join("?" for _ in current)
             with connect(database) as conn:
                 rows = conn.execute(f"""
-                    SELECT b.id, b.path, b.favorite,
+                    SELECT b.id, b.source, b.path, b.favorite,
                         CASE WHEN m.book_id IS NULL THEN b.status ELSE 'manual' END AS status,
                         b.album_source, t.kind, t.name
                     FROM books b
@@ -291,10 +371,10 @@ def create_app(config_path, database, no_jm=False, base=BASE):
                     LEFT JOIN visible_book_tags t ON b.id = t.book_id
                     WHERE b.source IN ({placeholders})
                     ORDER BY b.path, t.kind, t.name
-                """, current).fetchall()
+                """, tuple(current)).fetchall()
             for row in rows:
                 book = books.setdefault(row["id"], {
-                    "id": row["id"], "name": Path(row["path"]).name,
+                    "id": row["id"], "name": book_name(row["path"], current[row["source"]]),
                     "favorite": bool(row["favorite"]), "status": row["status"], "tag_source": row["album_source"], "tags": [],
                 })
                 if row["kind"]:
@@ -438,11 +518,11 @@ def create_app(config_path, database, no_jm=False, base=BASE):
 
     @app.get("/api/books/<int:book_id>/pages")
     def pages(book_id):
-        path, kind, signature = book_path(book_id)
+        path, kind, signature, split = book_path(book_id)
         try:
             if kind == "images":
                 dimensions = []
-                for image in cached_image_pages(path, signature):
+                for image in cached_image_pages(path, signature, split):
                     if image.is_symlink() or not image.resolve().is_relative_to(path):
                         dimensions.append([1, 1])
                         continue
@@ -467,10 +547,10 @@ def create_app(config_path, database, no_jm=False, base=BASE):
 
     @app.get("/api/books/<int:book_id>/pages/<int:page>")
     def page_image(book_id, page, cover=False):
-        path, kind, signature = book_path(book_id)
+        path, kind, signature, split = book_path(book_id)
         try:
             if kind == "images":
-                entries = cached_image_pages(path, signature)
+                entries = cached_image_pages(path, signature, split)
                 if not 1 <= page <= len(entries):
                     abort(404)
                 entry = entries[page - 1]

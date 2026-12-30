@@ -343,3 +343,54 @@ dialog select {
   background: var(--surface);
   color: var(--accent);
 }
+
+.dir-field, .setup-panel, .dir-rows, .dir-row { min-width: 0; }
+.dir-field {
+  margin: .2rem 0;
+  padding: .7rem .8rem;
+  border: 1px solid var(--line);
+  border-radius: .55rem;
+  display: grid;
+  gap: .45rem;
+}
+.dir-field legend { padding: 0 .35rem; color: var(--accent); font-size: .9rem; }
+.dir-field .hint { color: var(--muted); font-size: .85rem; }
+.dir-rows { display: grid; gap: .4rem; }
+.dir-row { display: flex; gap: .4rem; align-items: center; }
+.dir-row input {
+  flex: 1;
+  min-width: 0;
+}
+.dir-row .dir-remove { white-space: nowrap; }
+.dir-add { justify-self: start; font-size: .875rem; }
+
+/* 扫描进度 */
+.job {
+  margin-top: 1rem;
+  padding: .6rem .8rem;
+  border: 1px solid var(--line);
+  border-radius: .55rem;
+  background: var(--surface);
+  display: grid;
+  gap: .45rem;
+}
+.job.error { border-color: #b4544f; }
+.job-track { height: .4rem; border-radius: 999px; overflow: hidden; background: #0b0e12; }
+.job-fill { height: 100%; width: 0; background: var(--accent); transition: width .25s ease; }
+.job-fill.indeterminate { width: 60% !important; animation: job-slide 1.2s ease-in-out infinite; }
+@keyframes job-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+#job-text { font-size: .875rem; color: var(--muted); overflow-wrap: anywhere; }
+
+/* 扫描预览 */
+#preview-dialog { width: min(100% - 2rem, 720px); max-height: 80vh; }
+.preview-body { margin-top: .6rem; display: grid; gap: .9rem; max-height: 55vh; overflow: auto; }
+.preview-body h3 { color: var(--accent); }
+.preview-path { color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
+.preview-names { font-size: .9rem; overflow-wrap: anywhere; }
+
+@media (prefers-reduced-motion: reduce) {
+  .job-fill.indeterminate { animation: none; }
+}
