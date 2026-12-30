@@ -73,6 +73,27 @@ python -m pip install -r requirements.txt
 python viewer.py
 ```
 
+## Windows 桌面版
+
+桌面版用 pywebview 打开同一套书库界面。只使用网页版时，无需安装桌面依赖。以下命令在项目目录的 PowerShell 中运行。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-desktop.txt
+.\.venv\Scripts\python.exe desktop.py
+```
+
+- 桌面版默认监听 `0.0.0.0`，优先使用 8000 端口，占用时自动更换。仅本机使用时可指定 `--host 127.0.0.1`。可用 `--port` 指定端口，`--no-jm` 跳过联网匹配。
+- 桌面版和网页版共用默认的 `data` 目录，同一个书库数据库只允许一个 Viewer 实例运行。重复启动桌面版会用浏览器打开已有服务。桌面版优先使用 `--data` 指定的目录，然后读取环境变量 `DOUJINSHI_VIEWER_DATA`。两者都未指定时使用程序同级的 `data`，无法写入时改用 `%LOCALAPPDATA%\DoujinshiViewer\data`。
+- 缺少 WebView2 或原生窗口启动失败时会改用浏览器，也可以直接加 `--browser`。关掉浏览器标签页后服务仍在运行。源码目录的 `start.bat` 可启动网页版，`stop.bat` 只停止脚本同级 `data` 目录下默认数据库对应的服务。通过源码启动时也可以在终端按 Ctrl+C 停止服务。
+
+如需打包，先执行以下命令生成图标并构建 `dist\DoujinshiViewer.exe`。默认使用系统上的 Poppler。如需在本机打包时一并收录 PDF 工具，先将环境变量 `POPPLER_BIN` 指向含 `pdfinfo.exe`、`pdftoppm.exe` 及所需 DLL 的目录。
+
+```powershell
+.\.venv\Scripts\python.exe tools\make_icon.py
+.\.venv\Scripts\pyinstaller.exe --noconfirm DoujinshiViewer.spec
+```
+
 ## 后台运行和停止
 
 个人内网使用，想从 SSH 退出后继续运行，`screen` 就够用。进入项目目录后执行：

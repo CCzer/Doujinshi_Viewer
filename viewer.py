@@ -19,6 +19,7 @@ from PIL import Image, ImageOps
 from flask import Flask, abort, jsonify, request, send_file
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from instance import AlreadyRunning, existing_url, local_url, serve, viewer_server
 from library import (IMAGE_TYPES, TAG_GROUPS, book_name, connect, discover, image_pages,
                      index_pending, init_database, make_client, natural_key, scan, tag_search_key)
 from nhentai import NhentaiClient
@@ -34,7 +35,8 @@ PAGE_ROT = re.compile(r"^Page\s+(\d+) rot:\s+(\d+)", re.M)
 
 
 def poppler(*command):
-    return subprocess.run(command, check=True, capture_output=True, timeout=30,
+    return subprocess.run(command, check=True, capture_output=True, timeout=60,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                           env={**os.environ, "LC_ALL": "C"}).stdout
 
 
@@ -598,11 +600,21 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if any(not shutil.which(command) for command in ("pdfinfo", "pdftoppm")):
         logging.warning("缺少 Poppler，PDF 暂无法阅读；图片阅读仍可用")
+    database = args.db.resolve()
+
+    def create():
+        return create_app(args.config.resolve(), database, args.no_jm)
+
     try:
-        app = create_app(args.config.resolve(), args.db.resolve(), args.no_jm)
+        with viewer_server(database, args.host, args.port, create) as (server, stop):
+            logging.info("Viewer 已启动 %s", local_url(args.host, server.server_port))
+            serve(server, stop)
+    except AlreadyRunning:
+        logging.warning("已有 Viewer 在运行 %s", existing_url(database, args.host) or "")
+    except KeyboardInterrupt:
+        pass
     except (ValueError, OSError) as error:
         parser.error(str(error))
-    app.run(host=args.host, port=args.port, threaded=True)
 
 
 if __name__ == "__main__":
